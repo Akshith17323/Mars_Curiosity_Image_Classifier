@@ -1,0 +1,12 @@
+# Dataset (fetch from Zenodo, DOI 10.5281/zenodo.1049137)
+data/
+.DS_Store
+
+# Personal
+AGENTS.md
+CLAUDE.md
+docs/issues.md
+docs/issues-archive.md
+docs/upcoming-features.md
+docs/decisions.md
+docs/decisions-archive.md

@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Audit the Mars surface image (Curiosity rover) labeled data set.
+
+Reads the three split files, the synset mapping and every image header, then
+writes docs/data-report.md and prints a short summary. Uses only numpy and
+Pillow, so it runs before PyTorch is installed.
+
+Usage:
+    python3 scripts/audit_data.py
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "data"
+SPLITS = ("train", "val", "test")
+REPORT = ROOT / "docs" / "data-report.md"
+
+
+def load_synset() -> dict[int, str]:
+    """Class id -> class name, from msl_synset_words-indexed.txt."""
+    names: dict[int, str] = {}
+    for line in (DATA / "msl_synset_words-indexed.txt").read_text().splitlines():
+        if not line.strip():
+            continue
+        idx, name = line.split(None, 1)
+        names[int(idx)] = name.strip()
+    return names
+
+
+def load_split(split: str) -> list[tuple[str, int]]:
+    """(relative image path, label) pairs for one split file."""
+    path = DATA / f"{split}-calibrated-shuffled.txt"
+    rows: list[tuple[str, int]] = []
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        rel, label = line.rsplit(None, 1)
+        rows.append((rel.strip(), int(label)))
+    return rows
+
+
+def sol_of(rel_path: str) -> int:
+    """The image's sol (Martian day), taken from the first four digits of the name."""
+    return int(Path(rel_path).name[:4])
+
+
+def md5(path: Path) -> str:
+    return hashlib.md5(path.read_bytes()).hexdigest()
+
+
+def macro_f1(y_true: list[int], y_pred: list[int], classes: list[int]) -> float:
+    """Macro-averaged F1 over `classes`: every class counts equally."""
+    y_true = np.asarray(y_true)
+    y_pred = np.asarray(y_pred)
+    f1s = []
+    for c in classes:
+        tp = int(np.sum((y_true == c) & (y_pred == c)))
+        fp = int(np.sum((y_true != c) & (y_pred == c)))
+        fn = int(np.sum((y_true == c) & (y_pred != c)))
+        denom = 2 * tp + fp + fn
+        f1s.append(0.0 if denom == 0 else 2 * tp / denom)
+    return float(np.mean(f1s))
+
+
+def main() -> None:
+    names = load_synset()
+    splits = {s: load_split(s) for s in SPLITS}
+    rows = [(s, rel, label) for s in SPLITS for rel, label in splits[s]]
+
+    labelled = {(rel, label) for _, rel, label in rows}
+    labelled_paths = {rel for _, rel, _ in rows}
+    on_disk = {p.relative_to(DATA).as_posix() for p in (DATA / "calibrated").glob("*.[jJ][pP][gG]")}
+
+    missing = sorted(labelled_paths - on_disk)
+    unlabelled = sorted(on_disk - labelled_paths)
+
+    # Same file listed in more than one split, and same bytes under two names.
+    per_path = defaultdict(set)
+    for s, rel, _ in rows:
+        per_path[rel].add(s)
+    in_two_splits = sorted(p for p, ss in per_path.items() if len(ss) > 1)
+
+    hashes = defaultdict(list)
+    for rel in sorted(on_disk):
+        hashes[md5(DATA / rel)].append(rel)
+    duplicate_groups = [v for v in hashes.values() if len(v) > 1]
+
+    # Class counts per split. Classes are the ids present in the label files.
+    classes = sorted({label for _, _, label in rows})
+    counts = {s: Counter(label for _, label in splits[s]) for s in SPLITS}
+    totals = Counter(label for _, _, label in rows)
+
+    # Sol ranges per split and whether the splits share any sol.
+    sols = {s: sorted({sol_of(rel) for rel, _ in splits[s]}) for s in SPLITS}
+    sol_sets = {s: set(v) for s, v in sols.items()}
+    shared_sols = {
+        f"{a}/{b}": sorted(sol_sets[a] & sol_sets[b])
+        for i, a in enumerate(SPLITS)
+        for b in SPLITS[i + 1 :]
+    }
+
+    # Image headers: mode and size of every file on disk.
+    modes: Counter[str] = Counter()
+    widths: list[int] = []
+    heights: list[int] = []
+    square = 0
+    unreadable: list[str] = []
+    for rel in sorted(on_disk):
+        try:
+            with Image.open(DATA / rel) as im:
+                w, h = im.size
+                modes[im.mode] += 1
+        except Exception as exc:  # unreadable or truncated file
+            unreadable.append(f"{rel}: {exc}")
+            continue
+        widths.append(w)
+        heights.append(h)
+        square += int(w == h)
+
+    # The "do nothing" floor: always predict the most common training class.
+    majority = counts["train"].most_common(1)[0][0]
+    test_true = [label for _, label in splits["test"]]
+    test_pred = [majority] * len(test_true)
+    floor_acc = float(np.mean(np.asarray(test_true) == majority))
+    floor_f1 = macro_f1(test_true, test_pred, classes)
+
+    # Only 24 of the 25 class ids in the synset appear in the labels.
+    absent = sorted(set(names) - set(classes))
+
+    lines: list[str] = []
+    w = lines.append
+    w("# Mars surface image (Curiosity rover) labeled data set — data report")
+    w("")
+    w("Generated by `scripts/audit_data.py`. Every number below is measured from the files")
+    w("in this repository, not quoted from the paper.")
+    w("")
+    w("## Files")
+    w("")
+    w(f"- Labelled images: **{len(rows):,}**")
+    w(f"- Images on disk: **{len(on_disk):,}**")
+    w(f"- Labelled but missing on disk: **{len(missing)}**")
+    w(f"- On disk but not in any split: **{len(unlabelled)}**")
+    w(f"- Listed in more than one split: **{len(in_two_splits)}**")
+    w(f"- Byte-identical duplicates: **{len(duplicate_groups)}** groups")
+    w("")
+    w("## Splits")
+    w("")
+    w("| Split | Images | Sol range |")
+    w("|---|---|---|")
+    for s in SPLITS:
+        w(f"| {s} | {len(splits[s]):,} | {sols[s][0]}–{sols[s][-1]} |")
+    w("")
+    w("Sols shared between splits (0 means the split is disjoint in time):")
+    w("")
+    for pair, shared in shared_sols.items():
+        w(f"- {pair}: {len(shared)}" + (f" → {shared[:10]}" if shared else ""))
+    w("")
+    w("## Classes")
+    w("")
+    w("| id | class | train | val | test | total | % of data |")
+    w("|---|---|---:|---:|---:|---:|---:|")
+    for c in classes:
+        pct = 100.0 * totals[c] / len(rows)
+        w(
+            f"| {c} | {names[c]} | {counts['train'][c]:,} | {counts['val'][c]:,} "
+            f"| {counts['test'][c]:,} | {totals[c]:,} | {pct:.1f}% |"
+        )
+    w("")
+    if absent:
+        ids = ", ".join(f"{c} ({names[c]})" for c in absent)
+        w(f"Class ids in the synset with no images: {ids}.")
+        w("")
+    w("## Images")
+    w("")
+    w(f"- Colour modes: {dict(modes)}")
+    w(f"- Width: min {min(widths)}, median {int(np.median(widths))}, max {max(widths)}")
+    w(f"- Height: min {min(heights)}, median {int(np.median(heights))}, max {max(heights)}")
+    w(f"- Square images: {square:,} of {len(widths):,} ({100.0 * square / len(widths):.1f}%)")
+    w(f"- Unreadable files: {len(unreadable)}")
+    w("")
+    w("## Floor: predicting the most common training class")
+    w("")
+    w(f"Most common training class: **{names[majority]}** (id {majority}).")
+    w("")
+    w("| Metric on the test split | Value |")
+    w("|---|---|")
+    w(f"| Accuracy | {floor_acc:.4f} |")
+    w(f"| Macro-F1 | {floor_f1:.4f} |")
+    w("")
+    w("Any model must beat both rows to count as doing anything.")
+    w("")
+
+    REPORT.parent.mkdir(parents=True, exist_ok=True)
+    REPORT.write_text("\n".join(lines) + "\n")
+
+    print(f"wrote {REPORT.relative_to(ROOT)}")
+    print(f"  labelled {len(rows):,} | on disk {len(on_disk):,} | unlabelled {len(unlabelled)}")
+    print(f"  duplicate paths across splits {len(in_two_splits)} | duplicate content groups {len(duplicate_groups)}")
+    print(f"  classes present {len(classes)} of {len(names)} | absent {absent}")
+    print(f"  modes {dict(modes)} | unreadable {len(unreadable)}")
+    print(f"  floor: accuracy {floor_acc:.4f} | macro-F1 {floor_f1:.4f}")
+    if unreadable:
+        print("  unreadable files:")
+        for line in unreadable:
+            print("   ", line)
+
+
+if __name__ == "__main__":
+    main()
